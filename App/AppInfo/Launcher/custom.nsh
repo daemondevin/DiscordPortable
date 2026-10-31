@@ -386,7 +386,7 @@ Function DSC_ProgressOpen
 	IntOp $R9 $0 / 2
 	IntOp $R8 $9 / 2
 	IntOp $9 $9 + $R8
-	; The window grows by the same amounts and stays centred where it was.
+	; The window grows by the same amounts and stays centered where it was.
 	IntOp $3 $3 - $1
 	IntOp $3 $3 + $R8
 	IntOp $4 $4 - $2
@@ -1169,6 +1169,53 @@ Function DSC_FileHas
 	Pop $3
 FunctionEnd
 
+; Writes the BetterDiscord loader to $0, the index.js of a
+; discord_desktop_core module. It loads BetterDiscord only when the launcher
+; set ${BDENV}, and writes what happens to Data\settings\ClientMod.log:
+; when Discord loads its core, whether BetterDiscord started, and when
+; Discord's windows open, so a start where BetterDiscord or Discord itself
+; doesn't come up can be told apart.
+Function DSC_WriteCoreLoader
+	Push $1
+	ClearErrors
+	FileOpen $1 $0 w
+	${IfNot} ${Errors}
+		FileWrite $1 `// Discord Portable: loads BetterDiscord when its launcher asks for it, and$\r$\n`
+		FileWrite $1 `// writes what happens to Data\settings\ClientMod.log.$\r$\n`
+		FileWrite $1 `const fs = require("fs");$\r$\n`
+		FileWrite $1 `const logFile = process.env.${LOGENV};$\r$\n`
+		FileWrite $1 `function log(text) {$\r$\n`
+		FileWrite $1 `$\tif (!logFile) return;$\r$\n`
+		FileWrite $1 `$\ttry {$\r$\n`
+		FileWrite $1 `$\t$\tfs.appendFileSync(logFile, "[core " + new Date().toISOString() + "] " + text + "\r\n");$\r$\n`
+		FileWrite $1 `$\t} catch (e) {}$\r$\n`
+		FileWrite $1 `}$\r$\n`
+		FileWrite $1 `const bd = process.env.${BDENV};$\r$\n`
+		FileWrite $1 `if (bd) {$\r$\n`
+		FileWrite $1 `$\tlog("core loaded by " + process.execPath + " (process " + process.pid + ", Electron " + process.versions.electron + ")");$\r$\n`
+		FileWrite $1 `$\ttry {$\r$\n`
+		FileWrite $1 `$\t$\tconst { app } = require("electron");$\r$\n`
+		FileWrite $1 `$\t$\tapp.on("browser-window-created", (event, win) => {$\r$\n`
+		FileWrite $1 `$\t$\t$\tlog("window created");$\r$\n`
+		FileWrite $1 `$\t$\t$\twin.webContents.once("did-finish-load", () => log("window loaded: " + win.webContents.getURL()));$\r$\n`
+		FileWrite $1 `$\t$\t$\twin.webContents.once("render-process-gone", (e, d) => log("window process gone: " + (d && d.reason)));$\r$\n`
+		FileWrite $1 `$\t$\t});$\r$\n`
+		FileWrite $1 `$\t$\tapp.on("will-quit", () => log("Discord quitting"));$\r$\n`
+		FileWrite $1 `$\t} catch (e) {}$\r$\n`
+		FileWrite $1 `$\tlog("BetterDiscord: " + bd + (fs.existsSync(bd) ? " (" + fs.statSync(bd).size + " bytes)" : " (file missing)"));$\r$\n`
+		FileWrite $1 `$\ttry {$\r$\n`
+		FileWrite $1 `$\t$\trequire(bd);$\r$\n`
+		FileWrite $1 `$\t$\tlog("BetterDiscord started");$\r$\n`
+		FileWrite $1 `$\t} catch (e) {$\r$\n`
+		FileWrite $1 `$\t$\tlog("BetterDiscord failed: " + ((e && e.stack) || e));$\r$\n`
+		FileWrite $1 `$\t}$\r$\n`
+		FileWrite $1 `}$\r$\n`
+		FileWrite $1 `module.exports = require("./core.asar");$\r$\n`
+		FileClose $1
+	${EndIf}
+	Pop $1
+FunctionEnd
+
 ; Rewrites the loader (index.js) of every discord_desktop_core module of the
 ; Discord that runs. With $R1 true it loads BetterDiscord first, but only
 ; when the launcher set ${BDENV}: Discord started any other way runs
@@ -1181,16 +1228,26 @@ Function DSC_PatchCore
 	Push $4
 	${GetParent} `$EXEDIR\App\$ProgramExecutable` $3
 	FindFirst $4 $2 `$3\modules\discord_desktop_core-*`
+	${If} $2 == ""
+	${AndIf} $R1 == true
+		; Discord downloads its modules on its first start, so a fresh
+		; version has none yet and BetterDiscord can't load this time.
+		${DscLog} "No discord_desktop_core module in $3\modules yet, so BetterDiscord can't load this time."
+	${EndIf}
 	${DoWhile} $2 != ""
 		StrCpy $0 `$3\modules\$2\discord_desktop_core\index.js`
 		${If} ${FileExists} $0
 			Push $2
 			${If} $R1 == true
-				StrCpy $2 ${BDENV}
+				; Loaders written by older packages don't log; they're
+				; replaced too.
+				StrCpy $2 ${LOGENV}
 				Call DSC_FileHas
 				${If} $1 != true
-					StrCpy $1 `// Discord Portable: loads BetterDiscord when its launcher asks for it.$\r$\nif (process.env.${BDENV}) {$\r$\n$\ttry {$\r$\n$\t$\trequire(process.env.${BDENV});$\r$\n$\t} catch (e) {$\r$\n$\t$\tconsole.error("BetterDiscord could not be loaded", e);$\r$\n$\t}$\r$\n}$\r$\nmodule.exports = require("./core.asar");$\r$\n`
-					Call DSC_WriteText
+					Call DSC_WriteCoreLoader
+					${DscLog} "BetterDiscord loader written: $0"
+				${Else}
+					${DscLog} "BetterDiscord loader already in place: $0"
 				${EndIf}
 			${Else}
 				StrCpy $2 betterdiscord
@@ -1276,6 +1333,8 @@ Function DSC_BetterDiscord
 	${EndIf}
 	${If} $R1 == true
 		System::Call `kernel32::SetEnvironmentVariable(t "${BDENV}", t "${BDASAR}")`
+		System::Call `kernel32::SetEnvironmentVariable(t "${LOGENV}", t "${MODLOG}")`
+		${DscLog} "BetterDiscord file OK: ${BDASAR}; Discord to start: App\$ProgramExecutable"
 	${Else}
 		StrCpy $R1 false
 	${EndIf}
